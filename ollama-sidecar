@@ -42,6 +42,11 @@ approx_gb() { local r; if r="$(row_for_model "$1")"; then field "$r" approx_down
 free_gb() { if [ -n "${SIDECAR_FREE_GB:-}" ]; then echo "$SIDECAR_FREE_GB"; else df -k "$HOME_DIR" | awk 'NR==2 {printf "%d", $4/1048576}'; fi; }
 context_for() { local r; if r="$(row_for_model "$1")"; then field "$r" context; else echo 32768; fi; }
 
+# Values that end up in sed, a unit file or JSON are checked first: a newline or a delimiter must not become a line of the unit.
+valid_model() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || die "not a model name: $1"; }
+valid_context() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 10000000 ] || die "--context must be a whole number of tokens, 1024 or more: $1"; }
+valid_path() { [[ "$1" != *$'\n'* && "$1" != *'#'* && "$1" != *'&'* && "$1" != *\\* ]] || die "a path with a newline, #, & or backslash is not accepted: $1"; }
+
 record_json() { # the galt-kernel model record; wire names only
   printf '{ "provider": "openai-chat", "endpoint": "http://%s/v1", "name": "%s", "options": { "context": %s } }\n' "$ENDPOINT_HOST" "$1" "$2"
 }
@@ -67,8 +72,10 @@ cmd_recommend() {
 }
 cmd_record() {
   local model="${1:?record needs a model}"; shift
+  valid_model "$model"
   local ctx; ctx="$(context_for "$model")"
   while [ $# -gt 0 ]; do case "$1" in --context) ctx="${2:?--context needs a number}"; shift ;; *) die "unknown argument: $1" ;; esac; shift; done
+  valid_context "$ctx"
   record_json "$model" "$ctx"
 }
 
@@ -138,6 +145,9 @@ cmd_install() {
     esac; shift
   done
   case "$OS" in Darwin|Linux) ;; *) die "unsupported OS: $OS (macOS and Linux only)" ;; esac
+  local pm; for pm in ${pulls[@]+"${pulls[@]}"}; do valid_model "$pm"; done
+  [ -z "$CONTEXT" ] || valid_context "$CONTEXT"
+  valid_path "$HOME_DIR"; [ -z "$OLLAMA" ] || valid_path "$OLLAMA"
   find_ollama || { [ "$inst" = 1 ] && install_ollama; } || die "ollama not found. Pass --ollama <path>, or --install-ollama (Linux), or install it first (macOS: brew install ollama)."
   say "ollama: $OLLAMA"
   [ -n "$CONTEXT" ] || CONTEXT="$(context_for "${pulls[0]:-gpt-oss:20b}")"
@@ -161,8 +171,10 @@ cmd_install() {
 connect_kernel() {
   local bin="${GALT_KERNEL_BIN:-$(command -v galt-kernel 2>/dev/null || true)}"
   [ -n "$bin" ] && [ -x "$bin" ] || { say "galt-kernel is not on PATH; add the record above to your agent.json (or set GALT_KERNEL_BIN)"; return 0; }
-  if ! "$bin" connect --help >/dev/null 2>&1; then say "this galt-kernel has no 'connect' verb; add the record above to your agent.json by hand"; return 0; fi
-  run "$bin" connect --wire openai-chat --endpoint "http://$ENDPOINT_HOST/v1" --name "$1" --option "context=$2"
+  # Never let the kernel wait on a prompt: stdin is closed for both calls (a terminal on stdin would send `connect` into its
+  # interactive menu). `--list` with no wire prints the provider table and exits without a network call or a prompt.
+  if ! "$bin" connect --list </dev/null >/dev/null 2>&1; then say "this galt-kernel has no 'connect' verb; add the record above to your agent.json by hand"; return 0; fi
+  run "$bin" connect --wire openai-chat --endpoint "http://$ENDPOINT_HOST/v1" --name "$1" --option "context=$2" </dev/null
 }
 cmd_uninstall() {
   while [ $# -gt 0 ]; do case "$1" in --dry-run) DRY=1 ;; *) die "unknown argument: $1" ;; esac; shift; done

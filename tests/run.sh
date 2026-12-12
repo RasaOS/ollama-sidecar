@@ -19,6 +19,8 @@ mkhost() { # a throwaway HOME with stubs
   stub ollama 'echo "OLLAMA_HOST=$OLLAMA_HOST $@" >> "'$H'/ollama.log"; [ "$1" = list ] && echo "gpt-oss:20b  abc  14 GB  now"; exit 0'
   stub curl 'echo "$@" >> "'$H'/curl.log"; case "$*" in *api/tags*) echo "{\"models\":[{\"name\":\"gpt-oss:20b\",\"model\":\"gpt-oss:20b\"}]}" ;; *) exit 0 ;; esac'
   stub kernel 'if [ "$1" = doctor ]; then echo "{\"ok\":true}"; elif [ "$1" = connect ] && [ "$2" = --help ]; then exit 0; else echo "$@" >> "'$H'/kernel.log"; fi'
+  # a kernel whose `connect` would prompt: it reports whether stdin was closed (/dev/null) or left open (a terminal or a pipe)
+  stub kernel-tty 'if [ -t 0 ] || [ -p /dev/stdin ]; then s=OPEN; else s=CLOSED; fi; echo "$s $*" >> "'$H'/kernel-tty.log"; exit 0'
   stub kernel-old 'if [ "$1" = connect ]; then exit 2; fi; echo "{\"ok\":true}"'
 }
 sc() { SIDECAR_TTY=0 HOME="$H" OLLAMA_BIN="$H/ollama" LAUNCHCTL="$H/launchctl" SYSTEMCTL="$H/systemctl" CURL="$H/curl" OLLAMA_WAIT_TRIES=2 SIDECAR_FREE_GB="${FREE:-100}" "$SC" "$@" </dev/null 2>&1; }
@@ -80,6 +82,24 @@ has "$(cat "$H/kernel.log")" "connect --wire openai-chat --endpoint http://127.0
 out="$(GALT_KERNEL_BIN="$H/kernel-old" sc install --pull gpt-oss:20b --connect)"; has "$out" "no 'connect' verb"
 out="$(GALT_KERNEL_BIN="$H/nokernel" sc install --pull gpt-oss:20b --connect)"; has "$out" "not on PATH"
 has "$(sc install --connect)" "--connect needs a model"
+
+t connect-never-waits; mkhost
+export SIDECAR_OS=Linux
+( sleep 4 ) | SIDECAR_TTY=0 HOME="$H" OLLAMA_BIN="$H/ollama" SYSTEMCTL="$H/systemctl" CURL="$H/curl" OLLAMA_WAIT_TRIES=2 SIDECAR_FREE_GB=100 GALT_KERNEL_BIN="$H/kernel-tty" "$SC" install --pull gpt-oss:20b --connect >/dev/null 2>&1
+log="$(cat "$H/kernel-tty.log")"
+eq "$(printf '%s\n' "$log" | grep -c '^CLOSED')" 2   # the probe and the real call both ran with stdin closed
+eq "$(printf '%s\n' "$log" | grep -c '^OPEN')" 0
+has "$log" "connect --wire openai-chat"
+
+t validation; mkhost
+export SIDECAR_OS=Linux
+has "$(sc install --context $'1024\nExecStart=/bin/evil')" "--context must be a whole number"
+has "$(sc install --context 12)" "--context must be a whole number"
+has "$(sc install --pull 'x; rm -rf ~')" "not a model name"
+has "$(sc record 'a#b')" "not a model name"
+has "$(sc record gpt-oss:20b --context abc)" "--context must be a whole number"
+has "$(sc install --ollama "$H/o#llama")" "not accepted"
+[ ! -e "$H/.config/systemd/user/ollama.service" ] && ok || bad "a refused install wrote a unit"
 
 t health; mkhost
 export SIDECAR_OS=Linux
