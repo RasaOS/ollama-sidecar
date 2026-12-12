@@ -1,0 +1,18 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n ollama-sidecar && bash tests/run.sh
+      - name: shellcheck (when available)
+        run: command -v shellcheck >/dev/null && shellcheck -S warning ollama-sidecar tests/run.sh || echo "shellcheck not installed"

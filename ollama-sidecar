@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# ollama-sidecar: run a local Ollama model server for galt-kernel on this machine, fetch a model you ask for, and say whether
+# it is healthy. Idempotent. Nothing is downloaded unless you name a model (--pull) or answer yes at a prompt.
+#
+#   ollama-sidecar install   [--dry-run] [--ollama PATH] [--install-ollama] [--pull MODEL]... [--yes] [--connect] [--context N]
+#   ollama-sidecar uninstall [--dry-run]
+#   ollama-sidecar health    [--model NAME] [--json] [--strict]
+#   ollama-sidecar recommend [--ram-gb N]       the model for this machine's memory, with its evidence label
+#   ollama-sidecar record MODEL [--context N]   the galt-kernel model record for MODEL, as JSON
+#
+# macOS: a launchd job (label com.ai-layer.ollama, a compatibility name) running a native `ollama serve` on 127.0.0.1:11434.
+# Linux: a systemd user unit (~/.config/systemd/user/ollama.service), no root and no GPU assumed.
+# Ollama itself is installed only when you pass --install-ollama (Linux: the official script, shown first); on macOS it prints
+# `brew install ollama`. A pull is refused unless free space stays above AI_ROUTER_MIN_FREE_DISK_GB (default 2) + 8 GB + the model.
+# Overrides for tests: HOME, OLLAMA_BIN, LAUNCHCTL, SYSTEMCTL, CURL, SIDECAR_OS, SIDECAR_RAM_GB, SIDECAR_FREE_GB, GALT_KERNEL_BIN.
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LABEL="com.ai-layer.ollama"
+HOME_DIR="${HOME}"
+ENDPOINT_HOST="127.0.0.1:11434"
+OS="${SIDECAR_OS:-$(uname -s)}"
+CURL="${CURL:-curl}"
+MODELS_DIR="$HOME_DIR/ai-layer/models"
+TABLE="$SELF_DIR/models-by-ram.json"
+
+say() { echo "[ollama-sidecar] $*"; }
+die() { echo "ollama-sidecar: $*" >&2; exit 1; }
+DRY=0
+run() { if [ "$DRY" = 1 ]; then say "[dry-run] \$ $*"; else "$@"; fi; }
+
+# ---- the model table (one JSON object per line, read with sed) -------------------------------------------------------------
+rows() { grep '"min_ram_gb"' "$TABLE"; }
+field() { sed -n "s/.*\"$2\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" <<<"$1" | head -1; }
+row_for_ram() { local ram="$1" r; while IFS= read -r r; do [ "$ram" -ge "$(field "$r" min_ram_gb)" ] && { echo "$r"; return 0; }; done < <(rows); return 1; }
+row_for_model() { local r; while IFS= read -r r; do [ "$(field "$r" model)" = "$1" ] && { echo "$r"; return 0; }; done < <(rows); return 1; }
+ram_gb() {
+  if [ -n "${SIDECAR_RAM_GB:-}" ]; then echo "$SIDECAR_RAM_GB"; return; fi
+  if [ "$OS" = "Darwin" ]; then echo $(( $(sysctl -n hw.memsize) / 1073741824 )); else awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo; fi
+}
+approx_gb() { local r; if r="$(row_for_model "$1")"; then field "$r" approx_download_gb; else echo 20; fi; } # unknown models are assumed large
+free_gb() { if [ -n "${SIDECAR_FREE_GB:-}" ]; then echo "$SIDECAR_FREE_GB"; else df -k "$HOME_DIR" | awk 'NR==2 {printf "%d", $4/1048576}'; fi; }
+context_for() { local r; if r="$(row_for_model "$1")"; then field "$r" context; else echo 32768; fi; }
+
+# Values that end up in sed, a unit file or JSON are checked first: a newline or a delimiter must not become a line of the unit.
+valid_model() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || die "not a model name: $1"; }
+valid_context() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 10000000 ] || die "--context must be a whole number of tokens, 1024 or more: $1"; }
+valid_path() { [[ "$1" != *$'\n'* && "$1" != *'#'* && "$1" != *'&'* && "$1" != *\\* ]] || die "a path with a newline, #, & or backslash is not accepted: $1"; }
+
+record_json() { # the galt-kernel model record; wire names only
+  printf '{ "provider": "openai-chat", "endpoint": "http://%s/v1", "name": "%s", "options": { "context": %s } }\n' "$ENDPOINT_HOST" "$1" "$2"
+}
+
+find_ollama() {
+  local c
+  if [ -n "${OLLAMA:-}" ]; then [ -x "$OLLAMA" ] && return 0; OLLAMA=""; fi # a named binary that is not executable is not found
+  for c in "$(command -v ollama 2>/dev/null || true)" /opt/homebrew/bin/ollama /usr/local/bin/ollama /usr/bin/ollama "$HOME_DIR/.local/bin/ollama" /Applications/Ollama.app/Contents/Resources/ollama; do
+    if [ -n "$c" ] && [ -x "$c" ]; then OLLAMA="$c"; return 0; fi
+  done
+  return 1
+}
+
+# ---- recommend / record ------------------------------------------------------------------------------------------------------
+cmd_recommend() {
+  local ram=""
+  while [ $# -gt 0 ]; do case "$1" in --ram-gb) ram="${2:?--ram-gb needs a number}"; shift ;; *) die "unknown argument: $1" ;; esac; shift; done
+  [ -n "$ram" ] || ram="$(ram_gb)"
+  local r; r="$(row_for_ram "$ram")" || die "no model in $TABLE fits $ram GB of memory; the smallest row needs $(field "$(rows | tail -1)" min_ram_gb) GB"
+  say "memory: $ram GB -> $(field "$r" model) (context $(field "$r" context), evidence: $(field "$r" evidence))"
+  say "source: $(sed -n 's/.*"source": *"\([^"]*\)".*/\1/p' <<<"$r")"
+  [ "$(field "$r" evidence)" = "measured" ] || say "this row is an estimate: the model was scored on a 24 GB machine, not on yours"
+}
+cmd_record() {
+  local model="${1:?record needs a model}"; shift
+  valid_model "$model"
+  local ctx; ctx="$(context_for "$model")"
+  while [ $# -gt 0 ]; do case "$1" in --context) ctx="${2:?--context needs a number}"; shift ;; *) die "unknown argument: $1" ;; esac; shift; done
+  valid_context "$ctx"
+  record_json "$model" "$ctx"
+}
+
+# ---- install -----------------------------------------------------------------------------------------------------------------
+render() { # template -> stdout
+  sed -e "s#__OLLAMA__#$OLLAMA#g" -e "s#__USER_HOME__#$HOME_DIR#g" -e "s#__MODELS_DIR__#$MODELS_DIR#g" -e "s#__CONTEXT__#$CONTEXT#g" "$1"
+}
+install_ollama() {
+  if [ "$OS" = "Darwin" ]; then
+    say "Ollama is not installed. Install it yourself (this tool does not): brew install ollama"; return 1
+  fi
+  say "installing Ollama with the official script (https://ollama.com/install.sh); it needs sudo and downloads a binary"
+  if [ "$DRY" = 1 ]; then say "[dry-run] \$ curl -fsSL https://ollama.com/install.sh | sh"; OLLAMA="/usr/local/bin/ollama"; return 0; fi
+  "$CURL" -fsSL https://ollama.com/install.sh | sh
+  find_ollama || die "the official installer ran but no ollama binary was found"
+}
+install_service_macos() {
+  local launchctl="${LAUNCHCTL:-launchctl}" plist="$HOME_DIR/Library/LaunchAgents/$LABEL.plist" uid; uid="$(id -u)"
+  run mkdir -p "$MODELS_DIR" "$HOME_DIR/Library/LaunchAgents" "$HOME_DIR/Library/Logs/ai-layer"
+  local new; new="$(mktemp)"; render "$SELF_DIR/templates/$LABEL.plist.template" > "$new"
+  if [ -f "$plist" ] && ! cmp -s "$new" "$plist"; then
+    local bk="$HOME_DIR/ai-layer/backup/$LABEL.$(date -u +%Y%m%dT%H%M%SZ).plist"
+    say "backing up the existing plist to $bk"; run mkdir -p "$HOME_DIR/ai-layer/backup"; run cp "$plist" "$bk"
+  fi
+  [ "$DRY" = 1 ] || cp "$new" "$plist"
+  say "wrote $plist"; rm -f "$new"
+  run "$launchctl" bootout "gui/$uid/$LABEL" 2>/dev/null || true
+  run "$launchctl" bootstrap "gui/$uid" "$plist"
+}
+install_service_linux() {
+  local systemctl="${SYSTEMCTL:-systemctl}" unit="$HOME_DIR/.config/systemd/user/ollama.service"
+  run mkdir -p "$MODELS_DIR" "$HOME_DIR/.config/systemd/user"
+  local new; new="$(mktemp)"; render "$SELF_DIR/templates/ollama.service.template" > "$new"
+  [ "$DRY" = 1 ] || cp "$new" "$unit"
+  say "wrote $unit"; rm -f "$new"
+  run "$systemctl" --user daemon-reload
+  run "$systemctl" --user enable --now ollama.service
+  say "to keep it running after you log out: loginctl enable-linger $(id -un)"
+}
+wait_up() {
+  local tries="${OLLAMA_WAIT_TRIES:-30}"
+  until OLLAMA_HOST="$ENDPOINT_HOST" "$OLLAMA" list >/dev/null 2>&1; do
+    tries=$((tries - 1)); [ "$tries" -gt 0 ] || die "the model server did not come up on $ENDPOINT_HOST"; sleep 1
+  done
+}
+pull_model() {
+  local m="$1" floor="${AI_ROUTER_MIN_FREE_DISK_GB:-2}" need have
+  need=$(( floor + 8 + $(approx_gb "$m") )); have="$(free_gb)"
+  [ "$have" -ge "$need" ] || die "refusing to pull $m: $have GB free, need $need GB (floor $floor + 8 headroom + ~$(approx_gb "$m") for the model)"
+  if [ "$DRY" = 1 ]; then say "[dry-run] \$ OLLAMA_HOST=$ENDPOINT_HOST $OLLAMA pull $m"; return 0; fi
+  wait_up
+  say "pulling $m (progress is Ollama's own)"
+  OLLAMA_HOST="$ENDPOINT_HOST" "$OLLAMA" pull "$m"   # streamed, not captured
+  OLLAMA_HOST="$ENDPOINT_HOST" "$OLLAMA" list | grep -q "^$m" || die "pulled $m but it is not in 'ollama list'"
+  say "$m is present"
+}
+cmd_install() {
+  local pulls=() yes=0 connect=0 inst=0 CONTEXT=""
+  OLLAMA="${OLLAMA_BIN:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) DRY=1 ;; --yes) yes=1 ;; --connect) connect=1 ;; --install-ollama) inst=1 ;;
+      --ollama) OLLAMA="${2:?--ollama needs a path}"; shift ;;
+      --pull) pulls+=("${2:?--pull needs a model}"); shift ;;
+      --context) CONTEXT="${2:?--context needs a number}"; shift ;;
+      *) die "unknown argument: $1" ;;
+    esac; shift
+  done
+  case "$OS" in Darwin|Linux) ;; *) die "unsupported OS: $OS (macOS and Linux only)" ;; esac
+  local pm; for pm in ${pulls[@]+"${pulls[@]}"}; do valid_model "$pm"; done
+  [ -z "$CONTEXT" ] || valid_context "$CONTEXT"
+  valid_path "$HOME_DIR"; [ -z "$OLLAMA" ] || valid_path "$OLLAMA"
+  find_ollama || { [ "$inst" = 1 ] && install_ollama; } || die "ollama not found. Pass --ollama <path>, or --install-ollama (Linux), or install it first (macOS: brew install ollama)."
+  say "ollama: $OLLAMA"
+  [ -n "$CONTEXT" ] || CONTEXT="$(context_for "${pulls[0]:-gpt-oss:20b}")"
+  if [ "$OS" = "Darwin" ]; then install_service_macos; else install_service_linux; fi
+  if [ ${#pulls[@]} -eq 0 ] && [ "$yes" = 0 ] && [ -t 0 ] && [ "${SIDECAR_TTY:-1}" = 1 ]; then
+    local rec; rec="$(field "$(row_for_ram "$(ram_gb)" || true)" model)"
+    if [ -n "$rec" ]; then
+      read -r -p "Download $rec now (~$(approx_gb "$rec") GB)? [y/N] " a || a=""
+      case "$a" in y|Y|yes) pulls+=("$rec") ;; esac
+    fi
+  fi
+  local m; for m in ${pulls[@]+"${pulls[@]}"}; do pull_model "$m"; done
+  local model="${pulls[0]:-}"
+  if [ -n "$model" ]; then
+    say "the galt-kernel model record:"; record_json "$model" "$CONTEXT"
+    if [ "$connect" = 1 ]; then connect_kernel "$model" "$CONTEXT"; fi
+  elif [ "$connect" = 1 ]; then die "--connect needs a model: pass --pull MODEL"
+  fi
+  say "installed (weights: $MODELS_DIR)"
+}
+connect_kernel() {
+  local bin="${GALT_KERNEL_BIN:-$(command -v galt-kernel 2>/dev/null || true)}"
+  [ -n "$bin" ] && [ -x "$bin" ] || { say "galt-kernel is not on PATH; add the record above to your agent.json (or set GALT_KERNEL_BIN)"; return 0; }
+  # Never let the kernel wait on a prompt: stdin is closed for both calls (a terminal on stdin would send `connect` into its
+  # interactive menu). `--list` with no wire prints the provider table and exits without a network call or a prompt.
+  if ! "$bin" connect --list </dev/null >/dev/null 2>&1; then say "this galt-kernel has no 'connect' verb; add the record above to your agent.json by hand"; return 0; fi
+  run "$bin" connect --wire openai-chat --endpoint "http://$ENDPOINT_HOST/v1" --name "$1" --option "context=$2" </dev/null
+}
+cmd_uninstall() {
+  while [ $# -gt 0 ]; do case "$1" in --dry-run) DRY=1 ;; *) die "unknown argument: $1" ;; esac; shift; done
+  if [ "$OS" = "Darwin" ]; then
+    local launchctl="${LAUNCHCTL:-launchctl}" plist="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"
+    run "$launchctl" bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    if [ -f "$plist" ]; then run mkdir -p "$HOME_DIR/ai-layer/backup"; run cp "$plist" "$HOME_DIR/ai-layer/backup/$LABEL.plist"; run rm -f "$plist"; say "removed $plist (a copy is in ~/ai-layer/backup)"; fi
+  else
+    local systemctl="${SYSTEMCTL:-systemctl}" unit="$HOME_DIR/.config/systemd/user/ollama.service"
+    run "$systemctl" --user disable --now ollama.service 2>/dev/null || true
+    [ -f "$unit" ] && { run rm -f "$unit"; run "$systemctl" --user daemon-reload; say "removed $unit"; }
+  fi
+  say "the weights under $MODELS_DIR were left in place; delete them by hand to free the disk"
+}
+
+# ---- health (a report; exit 0 unless --strict) -------------------------------------------------------------------------------
+cmd_health() {
+  local model="" json=0 strict=0
+  while [ $# -gt 0 ]; do case "$1" in --model) model="${2:?--model needs a name}"; shift ;; --json) json=1 ;; --strict) strict=1 ;; *) die "unknown argument: $1" ;; esac; shift; done
+  local reach=false present=null tags ctxset=false kernel=null
+  if tags="$("$CURL" -fsS --max-time 3 "http://$ENDPOINT_HOST/api/tags" 2>/dev/null)"; then
+    reach=true
+    if [ -n "$model" ]; then if grep -q "\"name\": *\"$model\"" <<<"$tags" || grep -q "\"model\": *\"$model\"" <<<"$tags"; then present=true; else present=false; fi; fi
+  fi
+  local svc="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"; [ "$OS" = "Linux" ] && svc="$HOME_DIR/.config/systemd/user/ollama.service"
+  grep -q "OLLAMA_CONTEXT_LENGTH" "$svc" 2>/dev/null && ctxset=true
+  local bin="${GALT_KERNEL_BIN:-$(command -v galt-kernel 2>/dev/null || true)}"
+  if [ -n "$bin" ] && [ -x "$bin" ]; then kernel="$("$bin" doctor --json 2>/dev/null || echo null)"; [ -n "$kernel" ] || kernel=null; fi
+  if [ "$json" = 1 ]; then
+    printf '{ "reachable": %s, "model": %s, "model_present": %s, "context_length_set": %s, "kernel_doctor": %s }\n' "$reach" "$([ -n "$model" ] && printf '"%s"' "$model" || echo null)" "$present" "$ctxset" "$kernel"
+  else
+    say "ollama reachable on $ENDPOINT_HOST: $reach"
+    [ -n "$model" ] && say "model $model present: $present"
+    say "OLLAMA_CONTEXT_LENGTH set in the service: $ctxset"
+    if [ "$kernel" = null ]; then say "galt-kernel doctor: not run (galt-kernel not on PATH, or it failed)"; else say "galt-kernel doctor: $kernel"; fi
+  fi
+  if [ "$strict" = 1 ]; then [ "$reach" = true ] && [ "$present" != false ] || exit 1; fi
+  return 0
+}
+
+main() {
+  local verb="${1:-}"; [ $# -gt 0 ] && shift
+  case "$verb" in
+    install) cmd_install "$@" ;; uninstall) cmd_uninstall "$@" ;; health) cmd_health "$@" ;;
+    recommend) cmd_recommend "$@" ;; record) cmd_record "$@" ;;
+    -h|--help|help|"") sed -n '2,16p' "$0" ;;
+    *) die "unknown verb: $verb (install, uninstall, health, recommend, record)" ;;
+  esac
+}
+main "$@"
