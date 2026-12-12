@@ -1,0 +1,5 @@
+ollama-sidecar
+Copyright 2026 Raico, Inc. and RasaOS contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE). It runs and configures Ollama (https://ollama.com),
+which is a separate program under its own license and is not included here.

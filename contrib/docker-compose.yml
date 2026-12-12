@@ -1,0 +1,25 @@
+# An alternative to the systemd user unit: Ollama in a container, published on 127.0.0.1 only. Not exercised by the tests.
+#   docker compose -f contrib/docker-compose.yml up -d
+#   docker compose -f contrib/docker-compose.yml exec ollama ollama pull <model>
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ${HOME}/ai-layer/models:/root/.ollama/models
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "5m"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_CONTEXT_LENGTH: "32768"
+    # GPU is optional. For an NVIDIA GPU (with the NVIDIA container toolkit) uncomment:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]

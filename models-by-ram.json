@@ -1,0 +1,9 @@
+{
+  "_comment": "Which model to start with for a machine's memory. `evidence` is `measured` only where that model was scored on that class of machine (the galt-kernel eval ledger, evals/models/MODELS.md: core-v1, 14 tests x 3 runs, tiny brain, context 32768, Mac mini M4 24 GB, Ollama 0.40.4). Every other row is an `estimate`: the model was scored on the 24 GB machine, and whether it fits and holds up in less memory has not been measured. 14B and larger did not pass the kernel's capability probe on the 24 GB machine and are not listed. One row per line: the sidecar reads this file with sed.",
+  "rows": [
+    { "min_ram_gb": 24, "model": "gpt-oss:20b", "context": 32768, "approx_download_gb": 14, "evidence": "measured", "source": "MODELS.md: 41/42 (97.6%), 12.8 GB resident, Mac mini M4 24 GB" },
+    { "min_ram_gb": 16, "model": "qwen3:8b", "context": 32768, "approx_download_gb": 6, "evidence": "estimate", "source": "MODELS.md: 34/42 (81%), 10.4 GB resident, scored on 24 GB; not measured at 16 GB" },
+    { "min_ram_gb": 12, "model": "qwen3:4b", "context": 32768, "approx_download_gb": 3, "evidence": "estimate", "source": "MODELS.md: 37/42 (88.1%), 7.6 GB resident, scored on 24 GB; thinking-only, slow turns; not measured at 12 GB" },
+    { "min_ram_gb": 8, "model": "llama3.2:3b", "context": 32768, "approx_download_gb": 2, "evidence": "estimate", "source": "MODELS.md: 25/42 (59.5%), 6 GB resident, scored on 24 GB; weak, not measured at 8 GB" }
+  ]
+}
